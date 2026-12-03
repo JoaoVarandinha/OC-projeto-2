@@ -25,9 +25,9 @@ static int victim_find_block(Cache *cache, uint32_t block_number)
 static uint32_t victim_select_slot(Cache *cache)
 {
     uint32_t lru_idx = 0;
-    uint64_t oldest_used = cache->victim[0].last_used;
+    uint64_t oldest_used = UINT64_MAX;
 
-    for (uint32_t i = 1; i < VICTIM_BLOCKS; ++i) {
+    for (uint32_t i = 0; i < VICTIM_BLOCKS; ++i) {
         if (!cache->victim[i].valid) {
             return i;
         }
