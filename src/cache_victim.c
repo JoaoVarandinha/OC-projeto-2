@@ -9,12 +9,17 @@
 #include "stats.h"
 #include <string.h>
 
+static uint32_t victim_l1_block_number(uint32_t index, uint32_t tag)
+{
+    return tag * L1_LINES + index;
+}
+
 /* Returns victim entry index on hit, or -1 on miss. */
 static int victim_find_block(Cache *cache, uint32_t block_number)
 {
     for (uint32_t i = 0; i < VICTIM_BLOCKS; ++i) {
-        VictimEntry *entry = &cache->victim[i];
-        if (entry->valid && entry->block_number == block_number) {
+        VictimEntry *v_entry = &cache->victim[i];
+        if (v_entry->valid && v_entry->block_number == block_number) {
             return (int)i;
         }
     }
@@ -47,83 +52,83 @@ static L1Line *victim_prepare_access(Cache *cache, uint32_t address)
     uint32_t block_number = address / BLOCK_SIZE;
     uint32_t index = block_number % L1_LINES;
     uint32_t tag = block_number / L1_LINES;
-    L1Line *l1_line = &cache->l1[index];
+    L1Line *l1_entry = &cache->l1[index];
 
-    /* 1. L1 Lookup */
-    if (l1_line->valid && l1_line->tag == tag) {
+    /* 1. L1 lookup */
+    if (l1_entry->valid && l1_entry->tag == tag) {
         stats_record(EVENT_L1_HIT);
-        l1_line->last_used = ++cache->clock;
-        return l1_line;
+        l1_entry->last_used = ++cache->clock;
+        return l1_entry;
     }
 
     stats_record(EVENT_L1_MISS);
 
-    /* 2. Victim Cache Lookup (only on L1 miss) */
+    /* 2. Victim cache lookup (only on L1 miss) */
     int v_idx = victim_find_block(cache, block_number);
     if (v_idx >= 0) {
         stats_record(EVENT_VICTIM_HIT);
         VictimEntry *v_entry = &cache->victim[v_idx];
 
-        if (l1_line->valid) {
+        if (l1_entry->valid) {
             /* Swap L1 block and matching victim entry */
             uint8_t temp_data[BLOCK_SIZE];
-            memcpy(temp_data, l1_line->data, BLOCK_SIZE);
-            bool temp_dirty = l1_line->dirty;
-            uint32_t old_l1_block = l1_line->tag * L1_LINES + index;
+            memcpy(temp_data, l1_entry->data, BLOCK_SIZE);
+            bool temp_dirty = l1_entry->dirty;
+            uint32_t old_block = victim_l1_block_number(index, l1_entry->tag);
 
-            memcpy(l1_line->data, v_entry->data, BLOCK_SIZE);
-            l1_line->dirty = v_entry->dirty;
-            l1_line->tag = tag;
-            l1_line->valid = true;
+            memcpy(l1_entry->data, v_entry->data, BLOCK_SIZE);
+            l1_entry->dirty = v_entry->dirty;
+            l1_entry->tag = tag;
+            l1_entry->valid = true;
 
             memcpy(v_entry->data, temp_data, BLOCK_SIZE);
-            v_entry->block_number = old_l1_block;
+            v_entry->block_number = old_block;
             v_entry->dirty = temp_dirty;
             v_entry->valid = true;
             v_entry->last_used = ++cache->clock;
         } else {
             /* Move victim block to invalid L1 line and invalidate victim entry */
-            memcpy(l1_line->data, v_entry->data, BLOCK_SIZE);
-            l1_line->dirty = v_entry->dirty;
-            l1_line->tag = tag;
-            l1_line->valid = true;
+            memcpy(l1_entry->data, v_entry->data, BLOCK_SIZE);
+            l1_entry->dirty = v_entry->dirty;
+            l1_entry->tag = tag;
+            l1_entry->valid = true;
 
             v_entry->valid = false;
         }
 
-        l1_line->last_used = ++cache->clock;
-        return l1_line;
+        l1_entry->last_used = ++cache->clock;
+        return l1_entry;
     }
 
-    /* 3. Victim Miss */
+    /* 3. Victim miss */
     stats_record(EVENT_VICTIM_MISS);
 
-    if (l1_line->valid) {
+    if (l1_entry->valid) {
         /* Move valid L1 block into victim cache */
-        uint32_t target_v = victim_select_slot(cache);
-        VictimEntry *v_entry = &cache->victim[target_v];
+        uint32_t target_v_slot = victim_select_slot(cache);
+        VictimEntry *v_entry = &cache->victim[target_v_slot];
 
         /* Write back evicted dirty victim block before overwriting */
         if (v_entry->valid && v_entry->dirty) {
             memory_write_block(v_entry->block_number * BLOCK_SIZE, v_entry->data);
         }
 
-        uint32_t old_l1_block = l1_line->tag * L1_LINES + index;
-        memcpy(v_entry->data, l1_line->data, BLOCK_SIZE);
-        v_entry->block_number = old_l1_block;
-        v_entry->dirty = l1_line->dirty;
+        uint32_t old_block = victim_l1_block_number(index, l1_entry->tag);
+        memcpy(v_entry->data, l1_entry->data, BLOCK_SIZE);
+        v_entry->block_number = old_block;
+        v_entry->dirty = l1_entry->dirty;
         v_entry->valid = true;
         v_entry->last_used = ++cache->clock;
     }
 
     /* Fetch requested block from memory into L1 */
-    memory_read_block(block_number * BLOCK_SIZE, l1_line->data);
-    l1_line->valid = true;
-    l1_line->dirty = false;
-    l1_line->tag = tag;
-    l1_line->last_used = ++cache->clock;
+    memory_read_block(block_number * BLOCK_SIZE, l1_entry->data);
+    l1_entry->valid = true;
+    l1_entry->dirty = false;
+    l1_entry->tag = tag;
+    l1_entry->last_used = ++cache->clock;
 
-    return l1_line;
+    return l1_entry;
 }
 
 uint8_t victim_read(Cache *cache, uint32_t address)
@@ -131,8 +136,8 @@ uint8_t victim_read(Cache *cache, uint32_t address)
     stats_record(EVENT_CPU_READ);
 
     uint32_t offset = address % BLOCK_SIZE;
-    L1Line *line = victim_prepare_access(cache, address);
-    return line->data[offset];
+    L1Line *l1_entry = victim_prepare_access(cache, address);
+    return l1_entry->data[offset];
 }
 
 void victim_write(Cache *cache, uint32_t address, uint8_t value)
@@ -140,29 +145,28 @@ void victim_write(Cache *cache, uint32_t address, uint8_t value)
     stats_record(EVENT_CPU_WRITE);
 
     uint32_t offset = address % BLOCK_SIZE;
-    L1Line *line = victim_prepare_access(cache, address);
-    line->data[offset] = value;
-    line->dirty = true;
+    L1Line *l1_entry = victim_prepare_access(cache, address);
+    l1_entry->data[offset] = value;
+    l1_entry->dirty = true;
 }
 
+/* Flushes L1 first (increasing index), then victim entries (increasing index). */
 void victim_flush(Cache *cache)
 {
-    /* Flush L1 first in increasing index order */
     for (uint32_t index = 0; index < L1_LINES; ++index) {
-        L1Line *line = &cache->l1[index];
-        if (line->valid && line->dirty) {
-            uint32_t block_number = line->tag * L1_LINES + index;
-            memory_write_block(block_number * BLOCK_SIZE, line->data);
-            line->dirty = false;
+        L1Line *l1_entry = &cache->l1[index];
+        if (l1_entry->valid && l1_entry->dirty) {
+            uint32_t block_number = victim_l1_block_number(index, l1_entry->tag);
+            memory_write_block(block_number * BLOCK_SIZE, l1_entry->data);
+            l1_entry->dirty = false;
         }
     }
 
-    /* Flush victim entries second in increasing index order */
     for (uint32_t i = 0; i < VICTIM_BLOCKS; ++i) {
-        VictimEntry *entry = &cache->victim[i];
-        if (entry->valid && entry->dirty) {
-            memory_write_block(entry->block_number * BLOCK_SIZE, entry->data);
-            entry->dirty = false;
+        VictimEntry *v_entry = &cache->victim[i];
+        if (v_entry->valid && v_entry->dirty) {
+            memory_write_block(v_entry->block_number * BLOCK_SIZE, v_entry->data);
+            v_entry->dirty = false;
         }
     }
-} 
+}

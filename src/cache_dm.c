@@ -8,88 +8,66 @@
 #include "memory.h"
 #include "stats.h"
 
-/* Decomposição do endereço:
- *   block_number = address / BLOCK_SIZE
- *   offset       = address % BLOCK_SIZE
- *   index        = block_number % L1_LINES
- *   tag          = block_number / L1_LINES
- */
+static uint32_t dm_block_number(uint32_t index, uint32_t tag)
+{
+    return tag * L1_LINES + index;
+}
+
+/* Returns the L1 line holding the requested block, fetching it on a miss. */
+static L1Line *dm_prepare_access(Cache *cache, uint32_t address)
+{
+    uint32_t block_number = address / BLOCK_SIZE;
+    uint32_t index = block_number % L1_LINES;
+    uint32_t tag = block_number / L1_LINES;
+    L1Line *entry = &cache->l1[index];
+
+    if (entry->valid && entry->tag == tag) {
+        stats_record(EVENT_L1_HIT);
+    } else {
+        stats_record(EVENT_L1_MISS);
+
+        if (entry->valid && entry->dirty) {
+            uint32_t old_block = dm_block_number(index, entry->tag);
+            memory_write_block(old_block * BLOCK_SIZE, entry->data);
+        }
+
+        memory_read_block(block_number * BLOCK_SIZE, entry->data);
+        entry->valid = true;
+        entry->dirty = false;
+        entry->tag = tag;
+    }
+
+    entry->last_used = ++cache->clock;
+    return entry;
+}
 
 uint8_t dm_read(Cache *cache, uint32_t address)
 {
     stats_record(EVENT_CPU_READ);
 
-    uint32_t block_number = address / BLOCK_SIZE;
     uint32_t offset = address % BLOCK_SIZE;
-    uint32_t index = block_number % L1_LINES;
-    uint32_t tag = block_number / L1_LINES;
-    L1Line *line = &cache->l1[index];
-
-    if (line->valid && line->tag == tag) {
-        stats_record(EVENT_L1_HIT);
-    } else {
-        stats_record(EVENT_L1_MISS);
-
-        /* Write-back do bloco antigo (só se válido e sujo). */
-        if (line->valid && line->dirty) {
-            uint32_t old_block = line->tag * L1_LINES + index;
-            memory_write_block(old_block * BLOCK_SIZE, line->data);
-        }
-
-        /* Fetch do bloco alinhado pedido; fica limpo. */
-        memory_read_block(block_number * BLOCK_SIZE, line->data);
-        line->valid = true;
-        line->dirty = false;
-        line->tag = tag;
-    }
-
-    line->last_used = ++cache->clock;
-    return line->data[offset];
+    L1Line *entry = dm_prepare_access(cache, address);
+    return entry->data[offset];
 }
 
 void dm_write(Cache *cache, uint32_t address, uint8_t value)
 {
     stats_record(EVENT_CPU_WRITE);
 
-    uint32_t block_number = address / BLOCK_SIZE;
     uint32_t offset = address % BLOCK_SIZE;
-    uint32_t index = block_number % L1_LINES;
-    uint32_t tag = block_number / L1_LINES;
-    L1Line *line = &cache->l1[index];
-
-    if (line->valid && line->tag == tag) {
-        stats_record(EVENT_L1_HIT);
-    } else {
-        stats_record(EVENT_L1_MISS);
-
-        /* Write-back do bloco antigo (só se válido e sujo). */
-        if (line->valid && line->dirty) {
-            uint32_t old_block = line->tag * L1_LINES + index;
-            memory_write_block(old_block * BLOCK_SIZE, line->data);
-        }
-
-        /* Write-allocate: traz o bloco da memória antes de escrever. */
-        memory_read_block(block_number * BLOCK_SIZE, line->data);
-        line->valid = true;
-        line->tag = tag;
-    }
-
-    line->data[offset] = value;
-    line->dirty = true;
-    line->last_used = ++cache->clock;
+    L1Line *entry = dm_prepare_access(cache, address);
+    entry->data[offset] = value;
+    entry->dirty = true;
 }
 
 void dm_flush(Cache *cache)
 {
-    /* Percorre as linhas por ordem crescente de índice; escreve os blocos
-     * válidos e sujos e limpa o dirty bit. Validade, tag, dados e recência
-     * mantêm-se. */
     for (uint32_t index = 0; index < L1_LINES; ++index) {
-        L1Line *line = &cache->l1[index];
-        if (line->valid && line->dirty) {
-            uint32_t block_number = line->tag * L1_LINES + index;
-            memory_write_block(block_number * BLOCK_SIZE, line->data);
-            line->dirty = false;
+        L1Line *entry = &cache->l1[index];
+        if (entry->valid && entry->dirty) {
+            uint32_t block_number = dm_block_number(index, entry->tag);
+            memory_write_block(block_number * BLOCK_SIZE, entry->data);
+            entry->dirty = false;
         }
     }
 }
